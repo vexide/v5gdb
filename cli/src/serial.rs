@@ -1,9 +1,9 @@
-use std::{borrow::Cow, io, iter, mem};
+use std::{borrow::Cow, future::pending, io, iter, mem};
 
 use cobs::{CobsDecoderOwned, DecodeError};
 use thiserror::Error;
-use tokio::io::{AsyncWrite, AsyncWriteExt, Stderr, stderr};
-use tracing::trace;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Stderr, stderr};
+use tracing::{info, trace};
 use vex_v5_serial::{
     Connection,
     serial::{SerialConnection, SerialError},
@@ -33,7 +33,7 @@ pub enum SerialStreamError<'a> {
 /// client). Debugger packets are dropped while there is no client.
 pub struct V5SerialStream<U, C> {
     pub device: SerialConnection,
-    pub client: Option<C>,
+    client: Option<C>,
     decoder: CobsDecoderOwned,
     /// The raw bytes of the frame currently being decoded, excluding delimiters.
     raw_frame: Vec<u8>,
@@ -43,6 +43,14 @@ pub struct V5SerialStream<U, C> {
 }
 
 pub type ErrorHandler = Box<dyn FnMut(SerialStreamError<'_>) + Send>;
+
+/// The result of [`V5SerialStream::read`], saying which side the data came from.
+pub enum ReadEvent {
+    /// Data was read from the device into the device buffer.
+    Device(Result<usize, SerialError>),
+    /// Data was read from the debug client into the client buffer.
+    Client(io::Result<usize>),
+}
 
 impl<U: AsyncWrite + Unpin, C: AsyncWrite + Unpin> V5SerialStream<U, C> {
     pub fn new(
@@ -63,6 +71,29 @@ impl<U: AsyncWrite + Unpin, C: AsyncWrite + Unpin> V5SerialStream<U, C> {
         }
     }
 
+    /// Sets the debug client which may communicate with the device over the
+    /// [`Debugger`](Channel::Debugger) channel.
+    pub fn set_client(&mut self, client: C) {
+        self.remove_client();
+        info!("Debug client is connected to device serial");
+        self.client = Some(client);
+    }
+
+    /// Removes the current debug client, so that packets received from the device on the
+    /// [`Debugger`](Channel::Debugger) are dropped.
+    pub fn remove_client(&mut self) {
+        if self.client.take().is_some() {
+            info!("Debug client disconnected from device serial, waiting for a new one");
+        }
+    }
+
+    /// Gets the current debug client which the device may send [`Debugger`](Channel::Debugger)
+    /// packets to.
+    pub fn client(&self) -> Option<&C> {
+        self.client.as_ref()
+    }
+
+    /// Get the current debug client which v5gdb is sending packets to.
     /// Handle incoming raw data from remote device.
     ///
     /// This will try to coerce any incoming data into packets from v5gdb. Any data that can't be
@@ -166,6 +197,31 @@ impl<U: AsyncWrite + Unpin, C: AsyncWrite + Unpin> V5SerialStream<U, C> {
                 false
             }
         }
+    }
+}
+
+impl<U: AsyncWrite + Unpin, C: AsyncRead + AsyncWrite + Unpin> V5SerialStream<U, C> {
+    /// Waits for data from either the device or the debug client.
+    ///
+    /// This only reads the data. Pass it to [`Self::handle_device_data`] or
+    /// [`Self::handle_client_data`] to forward it. If there is no client, this only reads from the
+    /// device. This is cancel safe.
+    pub async fn read(&mut self, device_buf: &mut [u8], client_buf: &mut [u8]) -> ReadEvent {
+        tokio::select! {
+            read = self.device.read_user(device_buf) => ReadEvent::Device(read),
+            read = read_client(self.client.as_mut(), client_buf) => ReadEvent::Client(read),
+        }
+    }
+}
+
+/// Reads from the debug client, or waits forever if none has connected yet.
+async fn read_client<C: AsyncRead + Unpin>(
+    client: Option<&mut C>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    match client {
+        Some(client) => client.read(buf).await,
+        None => pending().await,
     }
 }
 

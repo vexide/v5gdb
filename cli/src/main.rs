@@ -1,33 +1,26 @@
 use std::{
-    cell::OnceCell, env::current_dir, ffi::OsString, future::pending, io, path::PathBuf,
-    process::exit, time::Duration,
+    cell::OnceCell, env::current_dir, ffi::OsString, path::PathBuf, process::exit, time::Duration,
 };
 
 use anyhow::Context;
 use clap::{Parser, builder::styling};
-use tokio::{
-    io::{AsyncReadExt, AsyncWrite, stderr},
-    net::{TcpListener, TcpStream},
-    task::JoinHandle,
-};
-use tracing::{debug, error, info, trace, warn};
+use tokio::io::AsyncWrite;
+use tracing::{debug, error, trace, warn};
 use tracing_subscriber::EnvFilter;
-use vex_v5_serial::{
-    Connection,
-    serial::{SerialConnection, SerialDevice, find_devices},
-};
+use vex_v5_serial::serial::{SerialConnection, SerialDevice, find_devices};
 
 use crate::{
     debugger::{Debugger, DebuggerKind},
     framework::{Project, ProjectKind},
     input::UserInput,
-    serial::{ErrorHandler, SerialStreamError, V5SerialStream, pros::ProsDecoder},
+    serial::{ErrorHandler, SerialStreamError, pros::ProsDecoder},
 };
 
 mod debugger;
 mod framework;
 mod input;
 mod serial;
+mod server;
 mod terminal;
 
 #[tokio::main]
@@ -219,53 +212,35 @@ impl App {
         elves
     }
 
-    async fn start_tcp(&mut self) -> anyhow::Result<JoinHandle<()>> {
+    async fn run(&mut self) -> anyhow::Result<()> {
+        self.resolve_args();
+
         let device = self
             .device
             .take()
-            .expect("tcp server should not have already started");
+            .expect("device should not have been used yet");
+
+        if self.args.terminal {
+            return terminal::run(device, self.args.user_io).await;
+        }
+
         // Open the device before listening so that errors (e.g. another program using the serial
         // port) are reported before anything tries to connect.
         let dev_conn = connect_device(&device)?;
-
         let addr = self.args.tcp.as_deref().unwrap_or("127.0.0.1:35537");
-        let server = TcpListener::bind(addr).await?;
-
-        if self.args.tcp.is_some() {
-            // This allows VS Code and others to know when we're ready to connect.
-            eprintln!("Listening on {}", server.local_addr()?);
-        }
-
-        let user_io = self.args.user_io;
         // When GDB runs as a subprocess, it needs to use stdin itself.
         let input = if self.args.tcp.is_some() {
             UserInput::stdin()
         } else {
             UserInput::none()
         };
-        Ok(tokio::spawn(async move {
-            if let Err(err) = serve_device_serial(dev_conn, server, user_io, input).await {
-                error!("TCP Server: {err:?}");
-            }
-        }))
-    }
-
-    async fn run(&mut self) -> anyhow::Result<()> {
-        self.resolve_args();
-
-        if self.args.terminal {
-            let device = self
-                .device
-                .take()
-                .expect("device should not have been used yet");
-            return terminal::run(device, self.args.user_io).await;
-        }
-
-        let server_task = self.start_tcp().await?;
+        let server = server::spawn(dev_conn, addr, self.args.user_io, input).await?;
 
         if self.args.tcp.is_some() {
+            // This allows VS Code and others to know when we're ready to connect.
+            eprintln!("Listening on {}", server.local_addr);
             debug!("TCP mode is on: won't spawn a debugger subprocess");
-            server_task.await?;
+            server.task.await?;
             return Ok(());
         }
 
@@ -329,88 +304,4 @@ fn connect_device(device: &SerialDevice) -> anyhow::Result<SerialConnection> {
     device
         .connect(Duration::from_secs(5))
         .context("Failed to open the V5's serial port (another program may be using it)")
-}
-
-/// Bridges the device's serial connection to GDB clients, one at a time.
-///
-/// Program output and input are forwarded the whole time, including while no client is connected.
-/// When a client connects, the program is interrupted so GDB can attach. After it disconnects, a
-/// new client can connect. This returns when the device is unplugged.
-async fn serve_device_serial(
-    dev_conn: SerialConnection,
-    server: TcpListener,
-    user_io: UserIoMode,
-    mut input: UserInput,
-) -> anyhow::Result<()> {
-    let mut program_output = [0; 2048];
-    let mut program_input = [0; 4096];
-
-    let user_out = make_user_out(stderr(), user_io);
-    let mut stream = V5SerialStream::new(dev_conn, None, user_out, make_error_handler());
-
-    loop {
-        tokio::select! {
-            read = stream.device.read_user(&mut program_output) => {
-                match read {
-                    Ok(0) => {
-                        error!("Device disconnected");
-                        break;
-                    }
-                    Ok(size) => stream.handle_device_data(&program_output[..size]).await?,
-                    Err(err) => {
-                        error!("Device disconnected: {err}");
-                        break;
-                    }
-                }
-            },
-            accepted = server.accept(), if stream.client.is_none() => {
-                let (client, addr) = accepted?;
-                debug!(%addr, "GDB connected");
-
-                // Pause the program in case it's running so that GDB can attach to it. This is
-                // sent before any of the client's data, so the device sees it first.
-                debug!("Sending interrupt to device");
-                serial::Packet::send_interrupt(&mut stream.device).await?;
-                stream.client = Some(client);
-            },
-            read = read_client(&mut stream.client, &mut program_input) => {
-                match read {
-                    Ok(0) => {
-                        info!("GDB disconnected, waiting for a new connection");
-                        stream.client = None;
-                    }
-                    Ok(size) => {
-                        let good = stream.handle_client_data(&program_input[..size]).await;
-                        if !good {
-                            // The device was likely unplugged. Exit cleanly instead of
-                            // panicking on the failed write.
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        warn!("GDB connection closed: {err}");
-                        info!("GDB disconnected, waiting for a new connection");
-                        stream.client = None;
-                    }
-                }
-            },
-            // Once this hits EOF, `next` will just stop resolving. Unlike --terminal, we don't
-            // exit, because a GDB might still want to talk to the device.
-            Some(data) = input.next() => {
-                if !stream.handle_user_input(&data).await {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Reads from the GDB client, or waits forever if none has connected yet.
-async fn read_client(client: &mut Option<TcpStream>, buf: &mut [u8]) -> io::Result<usize> {
-    match client {
-        Some(client) => client.read(buf).await,
-        None => pending().await,
-    }
 }
