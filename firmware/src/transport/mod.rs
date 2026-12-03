@@ -94,7 +94,7 @@ pub unsafe trait Transport: Send + 'static {
 /// Debug logging via stdio.
 ///
 /// When using this transport, input and output are muxed as [described in the
-/// wiki](https://github.com/vexide/v5gdb/wiki/Transports#stdio-transport-usb-serial).
+/// user manual](https://v5gdb.vexide.dev/reference/transports.html#stdio-transport-usb-serial).
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StdioTransport {
