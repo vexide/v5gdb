@@ -10,9 +10,9 @@
 //! its dependencies. Everything from xPack is copied into the repack without modification.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -63,6 +63,40 @@ const WINDOWS_PYTHON_VERSION: &str = "3.13.12";
 /// manually.
 const WINDOWS_PYTHON_LICENSE: &[u8] = include_bytes!("../assets/python-win-LICENSE.txt");
 
+/// The version of the repackaged GDB, as used in the release tag (`gdb-v<version>`).
+pub fn version() -> String {
+    format!("{XPACK_VERSION}-r{REVISION}")
+}
+
+pub fn repack(out_dir: &Path, platforms: &[String]) -> Result<()> {
+    let selected = Platform::filter(platforms)?;
+
+    let downloads = out_dir.join("downloads");
+    fs::create_dir_all(&downloads)?;
+    let dist = out_dir.join("dist");
+    _ = fs::remove_dir_all(&dist);
+    fs::create_dir_all(&dist)?;
+
+    let mut sums = String::new();
+    let mut versions = None;
+    for platform in selected {
+        let (bundle, bundle_versions) = platform.repack(&downloads, &dist)?;
+        let filename = bundle.file_name().unwrap().display();
+        sums += &format!("{}  {filename}\n", sha256_file(&bundle)?);
+        versions = Some(bundle_versions);
+    }
+
+    fs::write(dist.join("SHA256SUMS"), &sums)?;
+    if let Some(versions) = versions {
+        fs::write(
+            out_dir.join("release-notes.md"),
+            release_notes(&versions, &sums),
+        )?;
+    }
+    print!("\n{sums}");
+    Ok(())
+}
+
 struct Platform {
     /// Platform name used in xPack release bundle.
     name: &'static str,
@@ -70,21 +104,28 @@ struct Platform {
     sha256: &'static str,
 }
 
+/// How a file from xPack's archive is treated in the repack.
+#[derive(PartialEq, Clone, Copy)]
+enum Role {
+    /// This file is always included in the repack.
+    Root,
+    /// The file is a shared library that's only kept if a [`Root`](Self::Root) links to it.
+    Library,
+    /// The file is not kept in the repack nor read out of the source archive.
+    Skip,
+}
+
 impl Platform {
     fn is_windows(&self) -> bool {
         self.name.starts_with("win32")
     }
 
-    fn archive_ext(&self) -> &'static str {
-        if self.is_windows() { "zip" } else { "tar.gz" }
-    }
-
-    fn xpack_file(&self) -> String {
-        format!(
-            "xpack-arm-none-eabi-gcc-{XPACK_VERSION}-{}.{}",
-            self.name,
-            self.archive_ext()
-        )
+    fn format(&self) -> ArchiveFormat {
+        if self.is_windows() {
+            ArchiveFormat::Zip
+        } else {
+            ArchiveFormat::TarGz
+        }
     }
 
     fn gdb_exe(&self) -> &'static str {
@@ -112,9 +153,49 @@ impl Platform {
         }
     }
 
+    /// Returns the role of a certain file in the xPack archive for this platform.
+    fn role(&self, rel: &str) -> Role {
+        if rel == self.gdb_exe()
+            || rel.starts_with("arm-none-eabi/share/gdb/")
+            || rel.starts_with("distro-info/")
+            // Windows: Python's extension modules and its standard library.
+            || rel.starts_with("bin/DLLs/")
+            || (rel.starts_with("bin/python") && rel.ends_with(".zip"))
+        {
+            return Role::Root;
+        }
+
+        // macOS and Linux: lib/python3.X/...
+        if let Some(rest) = rel.strip_prefix("lib/python3") {
+            let mut parts = rest.split('/').skip(1);
+            let dir = parts.next().unwrap_or_default();
+            let subdir = parts.next().unwrap_or_default();
+
+            // GDB doesn't use these.
+            let excluded_module = dir == "lib-dynload" && subdir.starts_with("_tkinter");
+            if EXCLUDED_PYTHON_DIRS.contains(&dir) || excluded_module {
+                return Role::Skip;
+            }
+            return Role::Root;
+        }
+
+        // The other `arm-none-eabi-*` programs are binutils, GCC, and non-Python GDB.
+        if rel.starts_with("bin/arm-none-eabi-") || rel.starts_with("libexec/gcc/") {
+            return Role::Skip;
+        }
+        if rel.starts_with("bin/") || rel.starts_with("libexec/") {
+            return Role::Library;
+        }
+        Role::Skip
+    }
+
     /// Downloads this xPack archive from GitHub (if needed), then checks its SHA-256.
     fn download(&self, dir: &Path) -> Result<PathBuf> {
-        let file: String = self.xpack_file();
+        let file = format!(
+            "xpack-arm-none-eabi-gcc-{XPACK_VERSION}-{}.{}",
+            self.name,
+            self.format().ext()
+        );
         let path = dir.join(&file);
         if path.exists() && sha256_file(&path)? == self.sha256 {
             return Ok(path);
@@ -140,107 +221,91 @@ impl Platform {
         Ok(path)
     }
 
-    fn repack(
-        &self,
-        downloads_dir: &Path,
-        dest_dir: &Path,
-        shasums: &mut String,
-    ) -> Result<ComponentVersions> {
-        let archive = self.download(downloads_dir)?;
+    /// Writes the repack for this platform to `dist`, returning its path.
+    fn repack(&self, downloads: &Path, dist: &Path) -> Result<(PathBuf, ComponentVersions)> {
+        let archive = self.download(downloads)?;
 
-        let work_dir = downloads_dir.join("../tmp").join(self.name);
-        _ = fs::remove_dir_all(&work_dir);
-        fs::create_dir_all(&work_dir)?;
-
-        println!("Extracting {}", archive.display());
-        let extracted_files = if self.is_windows() {
-            let mut files = extract_zip(&archive, &work_dir)?;
-            add_windows_python_license(&work_dir, &mut files)?;
-            files
-        } else {
-            extract_tar(&archive, &work_dir)?
-        };
-
-        let files = self.select_files(&work_dir, &extracted_files)?;
-        let component_versions = ComponentVersions::detect(&work_dir)?;
-        let readme = self.readme(&component_versions);
-
-        let bundle_name = format!("arm-none-eabi-gdb-{}-{}", version(), self.name);
-        let bundle_filename = format!("{bundle_name}.{}", self.archive_ext());
-        let bundle = NewBundle {
-            path: dest_dir.join(&bundle_filename),
-            name: bundle_name,
-            src_dir: &work_dir,
-            file_paths: &files,
-            readme: &readme,
-        };
-
-        println!("Bundling {} ({} files)", bundle.path.display(), files.len());
+        println!("Reading {}", archive.display());
+        let mut tree = self
+            .format()
+            .read(&archive, |rel| self.role(rel) != Role::Skip)?;
+        // HACK: xPack doesn't include the Python license on Windows, so we have to add it manually.
+        // https://github.com/xpack-dev-tools/xbb-helper-xpack/issues/3
         if self.is_windows() {
-            bundle.write_zip()?;
-        } else {
-            bundle.write_tar()?;
+            add_windows_python_license(&mut tree)?;
         }
+        let versions = ComponentVersions::detect(&tree)?;
 
-        let hash = sha256_file(&bundle.path)?;
-        *shasums += &format!("{hash}  {bundle_filename}\n");
-        fs::remove_dir_all(&work_dir)?;
+        let needed = self.needed_files(&tree)?;
+        tree.retain(|rel, _| needed.contains(rel));
+        tree.insert("README.md".into(), Entry::file(self.readme(&versions)));
 
-        Ok(component_versions)
+        let name = format!("arm-none-eabi-gdb-{}-{}", version(), self.name);
+        let path = dist.join(format!("{name}.{}", self.format().ext()));
+        println!("Bundling {} ({} files)", path.display(), tree.len());
+        self.format().write(&path, &name, &tree)?;
+        Ok((path, versions))
     }
 
-    /// Returns the files to keep: the roots, and every shared library they load (transitively) that
-    /// is part of the archive.
-    fn select_files(&self, work: &Path, extracted: &[String]) -> Result<BTreeSet<String>> {
-        // Lowercase because Windows DLL names are case-insensitive.
-        let by_lower_path: HashMap<String, &str> = extracted
-            .iter()
-            .map(|rel| (rel.to_lowercase(), rel.as_str()))
-            .collect();
-
-        let mut selected = BTreeSet::new();
-        let mut queue: Vec<String> = extracted
-            .iter()
-            .filter(|rel| is_root_file(self, rel))
-            .cloned()
-            .collect();
-        if !queue.iter().any(|rel| rel == self.gdb_exe()) {
+    /// Returns all filenames that are needed in the repack from `tree`.
+    fn needed_files(&self, tree: &Tree) -> Result<BTreeSet<String>> {
+        if !tree.contains_key(self.gdb_exe()) {
             bail!("{} isn't in the archive", self.gdb_exe());
         }
 
-        // Discover dependencies.
+        let files_by_role = tree
+            .keys()
+            .map(|rel| (rel.as_ref(), self.role(rel)))
+            .collect::<BTreeMap<&str, Role>>();
+
+        // We look up libraries by filename only, which handles Mach-O paths starting with
+        // `@rpath/...`. Lowercase because Windows DLL names are case-insensitive.
+        let mut libraries = HashMap::new();
+        for (&rel, &role) in &files_by_role {
+            if role == Role::Library
+                && let Some(other) = libraries.insert(file_name(rel).to_lowercase(), rel)
+            {
+                // It's a bit lazy to not actually read the directory names, but it makes the
+                // dependency logic a little easier. If we encounter this error then this logic
+                // should be refactored.
+                bail!("{rel} and {other} have the same filename, not sure which to keep");
+            }
+        }
+
+        let mut queue: Vec<&str> = files_by_role
+            .into_iter()
+            .filter(|&(_, role)| role == Role::Root)
+            .map(|(rel, _)| rel)
+            .collect();
+
+        let mut needed = BTreeSet::new();
         while let Some(rel) = queue.pop() {
-            if !selected.insert(rel.clone()) {
+            if !needed.insert(rel.to_owned()) {
                 continue;
             }
-            let path = work.join(&rel);
-            let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
 
-            if path.symlink_metadata()?.is_symlink() {
-                let target = format!("{dir}/{}", fs::read_link(&path)?.display());
-                // This could also trigger if a symlink does something like `../lib/foo`.
-                if !by_lower_path.contains_key(&target.to_lowercase()) {
-                    bail!("{rel} links to {target}, which wasn't extracted");
+            match &tree[rel].kind {
+                EntryKind::Symlink(target) => {
+                    let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    let target = format!("{dir}/{target}");
+                    // This doesn't canonicalize, so it could also trigger if a symlink does
+                    // something like `../lib/foo`.
+                    let (target, _) = tree.get_key_value(&target).with_context(|| {
+                        format!("{rel} links to {target}, which wasn't assigned a role")
+                    })?;
+                    queue.push(target);
                 }
-                queue.push(target);
-                continue;
-            }
-
-            for lib in linked_libraries(&path)? {
-                // To make things a bit simpler, we only care about the filename. This helps us deal
-                // with Mach-O paths which have a prefix like @rpath/...
-                let filename = lib.rsplit('/').next().unwrap();
-                let found = [dir, "libexec", "bin", "bin/DLLs"]
-                    .iter()
-                    .find_map(|d| by_lower_path.get(&format!("{d}/{filename}").to_lowercase()));
-                // If we didn't find a dylib in one of the known locations, it's probably an OS
-                // library like libc.
-                if let Some(found) = found {
-                    queue.push(found.to_string());
+                EntryKind::File(data) => {
+                    // Libraries that aren't in the archive are from the OS, like libc.
+                    queue.extend(
+                        linked_libraries(data)
+                            .into_iter()
+                            .filter_map(|lib| libraries.get(&file_name(lib).to_lowercase())),
+                    );
                 }
             }
         }
-        Ok(selected)
+        Ok(needed)
     }
 
     /// Generates the README for a repack.
@@ -280,35 +345,210 @@ Licenses for any tools included in the xPack toolchain can be found in `distro-i
     }
 }
 
-/// The version of the repackaged GDB, as used in the release tag (`gdb-v<version>`).
-pub fn version() -> String {
-    format!("{XPACK_VERSION}-r{REVISION}")
+/// Files from an archive, by path relative to its top-level directory.
+type Tree = BTreeMap<String, Entry>;
+
+struct Entry {
+    mode: u32,
+    kind: EntryKind,
 }
 
-pub fn repack(out_dir: &Path, platforms: &[String]) -> Result<()> {
-    let selected = Platform::filter(platforms)?;
+enum EntryKind {
+    File(Vec<u8>),
+    Symlink(String),
+}
 
-    let downloads = out_dir.join("downloads");
-    fs::create_dir_all(&downloads)?;
-    let dist = out_dir.join("dist");
-    _ = fs::remove_dir_all(&dist);
-    fs::create_dir_all(&dist)?;
+impl Entry {
+    fn file(data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            mode: 0o644, // rw- r-- r--
+            kind: EntryKind::File(data.into()),
+        }
+    }
+}
 
-    let mut sums = String::new();
-    let mut versions = None;
-    for platform in selected {
-        versions = Some(platform.repack(&downloads, &dist, &mut sums)?);
+#[derive(Clone, Copy)]
+enum ArchiveFormat {
+    TarGz,
+    Zip,
+}
+
+impl ArchiveFormat {
+    fn ext(self) -> &'static str {
+        match self {
+            Self::TarGz => "tar.gz",
+            Self::Zip => "zip",
+        }
     }
 
-    fs::write(dist.join("SHA256SUMS"), &sums)?;
-    if let Some(versions) = versions {
-        fs::write(
-            out_dir.join("release-notes.md"),
-            release_notes(&versions, &sums),
-        )?;
+    /// Reads the files of an archive that `keep` accepts.
+    ///
+    /// Paths passed to `keep` and in the resulting tree are relative to the archive's top-level
+    /// directory.
+    fn read(self, archive: &Path, keep: impl Fn(&str) -> bool) -> Result<Tree> {
+        let reader = BufReader::new(File::open(archive)?);
+        let mut tree = Tree::new();
+        let wanted = |path: &str| {
+            strip_top_dir(path)
+                .filter(|rel| keep(rel))
+                .map(str::to_owned)
+        };
+
+        match self {
+            Self::TarGz => Self::read_tgz(reader, &mut tree, wanted)?,
+            Self::Zip => Self::read_zip(reader, &mut tree, wanted)?,
+        }
+        Ok(tree)
     }
-    print!("\n{sums}");
-    Ok(())
+
+    /// Reads a tar.gz archive from `reader` into `tree`.
+    ///
+    /// `filter` is called on each file to decide whether to include it and what its path in `tree`
+    /// should be.
+    fn read_tgz(
+        reader: BufReader<File>,
+        tree: &mut Tree,
+        filter: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        let mut tar = tar::Archive::new(GzDecoder::new(reader));
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let kind = entry.header().entry_type();
+
+            let path = entry.path()?.to_string_lossy().into_owned();
+            let Some(dest) = filter(&path).filter(|_| !kind.is_dir()) else {
+                continue;
+            };
+
+            let mode = entry.header().mode()?;
+            let kind = if kind.is_symlink() {
+                let target = entry.link_name()?.context("symlink without target")?;
+                EntryKind::Symlink(target.to_string_lossy().into_owned())
+            } else if kind.is_file() {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data)?;
+                EntryKind::File(data)
+            } else {
+                bail!("{path}: unsupported tar entry type {kind:?}");
+            };
+
+            tree.insert(dest, Entry { mode, kind });
+        }
+        Ok(())
+    }
+
+    /// Reads a zip archive from `reader` into `tree`.
+    ///
+    /// `filter` is called on each file to decide whether to include it and what its path in `tree`
+    /// should be.
+    fn read_zip(
+        reader: BufReader<File>,
+        tree: &mut Tree,
+        filter: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        let mut zip = zip::ZipArchive::new(reader)?;
+        for i in 0..zip.len() {
+            let mut file = zip.by_index(i)?;
+            if file.is_dir() {
+                continue;
+            }
+            let path = file
+                .enclosed_name()
+                .with_context(|| format!("unsafe path in archive: {:?}", file.name()))?
+                .to_string_lossy()
+                // Windows.
+                .replace('\\', "/");
+
+            let Some(rel) = filter(&path) else {
+                continue;
+            };
+            // Windows doesn't like them.
+            if file.is_symlink() {
+                bail!("{path}: symlinks in zip archives aren't supported");
+            }
+
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            let mode = file.unix_mode().unwrap_or(0o644);
+            tree.insert(
+                rel,
+                Entry {
+                    mode,
+                    kind: EntryKind::File(data),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes `tree` to an archive under a `prefix/` directory.
+    ///
+    /// Timestamps and owners are fixed so the output is reproducible.
+    fn write(self, archive: &Path, prefix: &str, tree: &Tree) -> Result<()> {
+        let writer = BufWriter::new(File::create(archive)?);
+        let archive_path = |rel: &str| format!("{prefix}/{rel}");
+
+        match self {
+            Self::TarGz => Self::write_tgz(writer, tree, archive_path)?,
+            Self::Zip => Self::write_zip(writer, tree, archive_path)?,
+        }
+        Ok(())
+    }
+
+    /// Writes `tree` to `writer` as a tar.gz archive.
+    ///
+    /// `archive_path` is called on each file to get its path in the archive.
+    fn write_tgz(
+        writer: BufWriter<File>,
+        tree: &Tree,
+        archive_path: impl Fn(&str) -> String,
+    ) -> Result<()> {
+        let mut tar = tar::Builder::new(GzEncoder::new(writer, Compression::best()));
+        for (rel, entry) in tree {
+            let path = archive_path(rel);
+            // A new header has a zero timestamp and owner.
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(entry.mode);
+            match &entry.kind {
+                EntryKind::File(data) => {
+                    header.set_size(data.len() as u64);
+                    tar.append_data(&mut header, path, data.as_slice())?;
+                }
+                EntryKind::Symlink(target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    tar.append_link(&mut header, path, target)?;
+                }
+            }
+        }
+        tar.into_inner()?.finish()?.flush()?;
+        Ok(())
+    }
+
+    /// Writes `tree` to `writer` as a zip archive.
+    ///
+    /// `archive_path` is called on each file to get its path in the archive.
+    fn write_zip(
+        writer: BufWriter<File>,
+        tree: &Tree,
+        archive_path: impl Fn(&str) -> String,
+    ) -> Result<()> {
+        use zip::{CompressionMethod, DateTime, write::SimpleFileOptions};
+
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(9))
+            .last_modified_time(DateTime::default());
+        let mut zip = zip::ZipWriter::new(writer);
+        for (rel, entry) in tree {
+            let EntryKind::File(data) = &entry.kind else {
+                bail!("{rel}: symlinks in zip archives aren't supported");
+            };
+            zip.start_file(archive_path(rel), options.unix_permissions(entry.mode))?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?.flush()?;
+        Ok(())
+    }
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -319,9 +559,9 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// Adds Python's license to xPack's Windows build, which leaves it out.
-fn add_windows_python_license(work: &Path, extracted: &mut Vec<String>) -> Result<()> {
-    if extracted
-        .iter()
+fn add_windows_python_license(tree: &mut Tree) -> Result<()> {
+    if tree
+        .keys()
         .any(|rel| rel.starts_with("distro-info/licenses/python-"))
     {
         return Ok(());
@@ -329,22 +569,22 @@ fn add_windows_python_license(work: &Path, extracted: &mut Vec<String>) -> Resul
 
     // Check that our license actually matches the version of Python xPack is using.
     let mut parts = WINDOWS_PYTHON_VERSION.split('.');
-    if !extracted.contains(&format!(
+    let dll = format!(
         "bin/python{}{}.dll",
         parts.next().unwrap(),
         parts.next().unwrap()
-    )) {
+    );
+    if !tree.contains_key(&dll) {
         bail!(
             "xPack's Windows build doesn't have Python {WINDOWS_PYTHON_VERSION}; update \
              WINDOWS_PYTHON_VERSION and xtask/assets/python-win-LICENSE.txt"
         );
     }
 
-    let rel = format!("distro-info/licenses/python-{WINDOWS_PYTHON_VERSION}/LICENSE.txt");
-    let out = work.join(&rel);
-    fs::create_dir_all(out.parent().unwrap())?;
-    fs::write(out, WINDOWS_PYTHON_LICENSE)?;
-    extracted.push(rel);
+    tree.insert(
+        format!("distro-info/licenses/python-{WINDOWS_PYTHON_VERSION}/LICENSE.txt"),
+        Entry::file(WINDOWS_PYTHON_LICENSE),
+    );
     Ok(())
 }
 
@@ -355,113 +595,19 @@ fn strip_top_dir(path: &str) -> Option<&str> {
         .filter(|rest| !rest.is_empty())
 }
 
-/// Whether a file might be needed in a repack. This avoids extracting compilers, but isn't as
-/// granular as `select_files`.
-fn maybe_useful_in_repack(rel: &str) -> bool {
-    if let Some(name) = rel.strip_prefix("bin/") {
-        // The other `arm-none-eabi-*` programs are binutils, GCC, and non-Python GDB.
-        return !name.starts_with("arm-none-eabi-") || rel.starts_with("bin/arm-none-eabi-gdb-py3");
-    }
-    (rel.starts_with("libexec/") && !rel.starts_with("libexec/gcc/"))
-        || rel.starts_with("lib/python3")
-        || rel.starts_with("arm-none-eabi/share/gdb/")
-        || rel.starts_with("distro-info/")
-}
-
-/// Extracts the candidate files of a `.tar.gz` into `dest`, returning their relative paths.
-fn extract_tar(archive: &Path, dest: &Path) -> Result<Vec<String>> {
-    let mut tar = tar::Archive::new(GzDecoder::new(BufReader::new(File::open(archive)?)));
-    let mut extracted = Vec::new();
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_string_lossy().into_owned();
-        let Some(rel) = strip_top_dir(&path) else {
-            continue;
-        };
-        if entry.header().entry_type().is_dir() || !maybe_useful_in_repack(rel) {
-            continue;
-        }
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_symlink()) {
-            bail!("{path}: unsupported tar entry type {kind:?}");
-        }
-        let out = dest.join(rel);
-        fs::create_dir_all(out.parent().unwrap())?;
-        entry.set_preserve_permissions(true);
-        entry.unpack(&out)?;
-        extracted.push(rel.to_owned());
-    }
-    Ok(extracted)
-}
-
-/// Extracts the candidate files of a `.zip` into `dest`, returning their relative paths.
-fn extract_zip(archive: &Path, dest: &Path) -> Result<Vec<String>> {
-    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?))?;
-    let mut extracted = Vec::new();
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i)?;
-        if file.is_dir() {
-            continue;
-        }
-
-        let path = file
-            .enclosed_name()
-            .with_context(|| format!("unsafe path in archive: {:?}", file.name()))?
-            .to_string_lossy()
-            // Windows.
-            .replace('\\', "/");
-        let Some(rel) = strip_top_dir(&path) else {
-            continue;
-        };
-
-        if !maybe_useful_in_repack(rel) {
-            continue;
-        }
-
-        let out = dest.join(rel);
-        fs::create_dir_all(out.parent().unwrap())?;
-
-        let mut dest = BufWriter::new(File::create(&out)?);
-        io::copy(&mut file, &mut dest)?;
-        extracted.push(rel.to_owned());
-    }
-    Ok(extracted)
-}
-
-/// Whether a file is kept regardless of whether anything links to it.
-fn is_root_file(platform: &Platform, rel: &str) -> bool {
-    if rel == platform.gdb_exe()
-        || rel.starts_with("arm-none-eabi/share/gdb/")
-        || rel.starts_with("distro-info/")
-        // Windows: Python's extension modules and its standard library.
-        || rel.starts_with("bin/DLLs/")
-        || (rel.starts_with("bin/python") && rel.ends_with(".zip"))
-    {
-        return true;
-    }
-    // macOS and Linux: lib/python3.X/...
-    if let Some(rest) = rel.strip_prefix("lib/python3") {
-        let mut parts = rest.split('/').skip(1);
-        let first = parts.next().unwrap_or_default();
-        // GDB doesn't use these.
-        let excluded_module =
-            first == "lib-dynload" && parts.next().is_some_and(|m| m.starts_with("_tkinter"));
-        return !EXCLUDED_PYTHON_DIRS.contains(&first) && !excluded_module;
-    }
-    false
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap()
 }
 
 /// The shared libraries an ELF, Mach-O, or PE file links against. Empty for other files.
-fn linked_libraries(path: &Path) -> Result<Vec<String>> {
-    let bytes = fs::read(path)?;
-    let libs = match Object::parse(&bytes) {
+fn linked_libraries(bytes: &[u8]) -> Vec<&str> {
+    match Object::parse(bytes) {
         Ok(Object::Elf(elf)) => elf.libraries,
         Ok(Object::PE(pe)) => pe.libraries,
         // The first entry is "self", the library's own install name.
         Ok(Object::Mach(Mach::Binary(macho))) => macho.libs.into_iter().skip(1).collect(),
         _ => Vec::new(),
-    };
-    Ok(libs.into_iter().map(str::to_owned).collect())
+    }
 }
 
 /// Versions of the bundled components in an xPack toolchain.
@@ -471,15 +617,17 @@ struct ComponentVersions {
 }
 
 impl ComponentVersions {
-    /// Read the license directory of the given xPack toolchain to infer license info.
-    fn detect(work: &Path) -> Result<Self> {
-        let names: Vec<String> = fs::read_dir(work.join("distro-info/licenses"))?
-            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-            .collect::<io::Result<_>>()?;
+    /// Infers versions from the names of the toolchain's license directories.
+    fn detect(tree: &Tree) -> Result<Self> {
         let find = |prefix: &str| {
-            names
-                .iter()
-                .find_map(|n| n.strip_prefix(prefix))
+            tree.keys()
+                .find_map(|rel| {
+                    let dir = rel
+                        .strip_prefix("distro-info/licenses/")?
+                        .split('/')
+                        .next()?;
+                    dir.strip_prefix(prefix)
+                })
                 .map(str::to_owned)
                 .with_context(|| format!("no distro-info/licenses/{prefix}* directory"))
         };
@@ -501,63 +649,4 @@ This release contains GDB {gdb} for `arm-none-eabi` with Python {python}, repack
 {sums}```
 "
     )
-}
-
-struct NewBundle<'a> {
-    name: String,
-    path: PathBuf,
-    src_dir: &'a Path,
-    file_paths: &'a BTreeSet<String>,
-    readme: &'a str,
-}
-
-impl NewBundle<'_> {
-    /// Writes a `.tar.gz` with the selected files under a `name/` directory. Symbolic links are
-    /// kept, and the timestamps and owners are fixed so the output is reproducible.
-    fn write_tar(&self) -> Result<()> {
-        let name = &self.name;
-
-        let dest = BufWriter::new(File::create(&self.path)?);
-        let gz = GzEncoder::new(dest, Compression::best());
-        let mut tar = tar::Builder::new(gz);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-
-        let mut header = tar::Header::new_gnu();
-        header.set_size(self.readme.len() as u64);
-        header.set_mode(0o644);
-        tar.append_data(
-            &mut header,
-            format!("{name}/README.md"),
-            self.readme.as_bytes(),
-        )?;
-
-        for rel in self.file_paths {
-            tar.append_path_with_name(self.src_dir.join(rel), format!("{name}/{rel}"))?;
-        }
-        tar.into_inner()?.finish()?.flush()?;
-        Ok(())
-    }
-
-    /// Writes a `.zip` with the selected files under a `name/` directory.
-    fn write_zip(&self) -> Result<()> {
-        use zip::{CompressionMethod, DateTime, write::SimpleFileOptions};
-
-        let name = &self.name;
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(9))
-            .last_modified_time(DateTime::default());
-        let dest = BufWriter::new(File::create(&self.path)?);
-        let mut zip = zip::ZipWriter::new(dest);
-
-        zip.start_file(format!("{name}/README.md"), options)?;
-        zip.write_all(self.readme.as_bytes())?;
-        for rel in self.file_paths {
-            zip.start_file(format!("{name}/{rel}"), options)?;
-            io::copy(&mut File::open(self.src_dir.join(rel))?, &mut zip)?;
-        }
-        zip.finish()?.flush()?;
-        Ok(())
-    }
 }
