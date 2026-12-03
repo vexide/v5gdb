@@ -4,27 +4,23 @@ use std::{
 
 use anyhow::Context;
 use clap::{Parser, builder::styling};
-use tokio::{
-    io::{AsyncReadExt, AsyncWrite, stderr},
-    net::TcpListener,
-    task::JoinHandle,
-};
+use tokio::io::AsyncWrite;
 use tracing::{debug, error, trace, warn};
 use tracing_subscriber::EnvFilter;
-use vex_v5_serial::{
-    Connection,
-    serial::{SerialConnection, SerialDevice, find_devices},
-};
+use vex_v5_serial::serial::{SerialConnection, SerialDevice, find_devices};
 
 use crate::{
     debugger::{Debugger, DebuggerKind},
     framework::{Project, ProjectKind},
-    serial::{ErrorHandler, SerialStreamError, V5SerialStream, pros::ProsDecoder},
+    input::UserInput,
+    serial::{ErrorHandler, SerialStreamError, pros::ProsDecoder},
 };
 
 mod debugger;
 mod framework;
+mod input;
 mod serial;
+mod server;
 mod terminal;
 
 #[tokio::main]
@@ -33,6 +29,13 @@ async fn main() -> anyhow::Result<()> {
     init_logging(args.debug_io)?;
     args.warn_if_ignored_args();
 
+    if let Err(err) = run(args).await {
+        error!("{err:?}");
+    }
+    Ok(())
+}
+
+async fn run(args: Args) -> anyhow::Result<()> {
     debug!("Scanning for VEX V5 devices to connect to...");
     let mut all_devices = find_devices()?;
     if all_devices.is_empty() {
@@ -71,18 +74,21 @@ pub const STYLES: styling::Styles = styling::Styles::styled()
 #[command(name = "v5gdb", version, author, styles(STYLES))]
 struct Args {
     /// Instead of starting GDB as a subprocess, open a GDB remote server on the given address.
-    #[clap(long)]
-    tcp: Option<String>,
-    /// Only show the program's output and v5gdb's logs, without starting a debugger.
     ///
-    /// Unlike the debugger modes, this does not interrupt the program when it connects.
-    #[clap(
-        short,
-        long,
-        conflicts_with_all = ["tcp", "elf_files_to_debug", "client", "lldb", "client_args"],
-    )]
+    /// In this mode, the program's output is printed to stderr and stdin is sent to the program.
+    #[clap(long)]
+    #[clap(conflicts_with_all = ["terminal"])]
+    tcp: Option<String>,
+    /// Access a Brain's serial I/O over stdin/stdout without starting a debugger.
+    ///
+    /// Unlike the debugger modes, this does not pause the program when it connects. Compared to
+    /// framework tools (e.g. pros terminal), this will also decode v5gdb's serial packets,
+    /// allowing for less garbled output.
+    #[clap(short, long)]
+    #[clap(conflicts_with_all = ["tcp"])]
     terminal: bool,
     /// List of ELF files to debug with GDB (has no effect in TCP mode).
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
     elf_files_to_debug: Vec<PathBuf>,
     /// Logs all decoding errors and serial I/O (same as adding `v5gdb::serial=trace` to
     /// `V5GDB_LOG`).
@@ -90,6 +96,7 @@ struct Args {
     debug_io: bool,
     /// Disables auto-discovery of ELF files when none are specified.
     #[clap(long, env = "V5GDB_NO_DISCOVER_ELF")]
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
     no_discover_elf: bool,
     /// Controls the format which is used to parse user serial output.
     ///
@@ -104,13 +111,16 @@ struct Args {
     /// `--lldb` is specified). By default, v5gdb searches for a suitable GDB executable in various
     /// locations.
     #[clap(short, long, env = "V5GDB_CLIENT")]
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
     client: Option<PathBuf>,
     /// Use LLDB as the debug client instead of GDB. This is turned on automatically if the
     /// `--client` executable's name contains "lldb".
     #[clap(long)]
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
     lldb: bool,
     /// Extra arguments to pass to the debug client.
     #[clap(short = 'C', long = "client-arg")]
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
     client_args: Vec<OsString>,
 }
 
@@ -202,47 +212,35 @@ impl App {
         elves
     }
 
-    async fn start_tcp(&mut self) -> anyhow::Result<JoinHandle<()>> {
-        let device = self
-            .device
-            .take()
-            .expect("tcp server should not have already started");
-        // Open the device before listening so that errors (e.g. another program using the serial
-        // port) are reported before anything tries to connect.
-        let dev_conn = connect_device(&device)?;
-
-        let addr = self.args.tcp.as_deref().unwrap_or("127.0.0.1:35537");
-        let server = TcpListener::bind(addr).await?;
-
-        if self.args.tcp.is_some() {
-            // This allows VS Code and others to know when we're ready to connect.
-            eprintln!("Listening on {}", server.local_addr()?);
-        }
-
-        let user_io = self.args.user_io;
-        Ok(tokio::spawn(async move {
-            if let Err(err) = serve_device_serial(dev_conn, server, user_io).await {
-                error!("{err:#}");
-            }
-        }))
-    }
-
     async fn run(&mut self) -> anyhow::Result<()> {
         self.resolve_args();
 
+        let device = self
+            .device
+            .take()
+            .expect("device should not have been used yet");
+
         if self.args.terminal {
-            let device = self
-                .device
-                .take()
-                .expect("device should not have been used yet");
             return terminal::run(device, self.args.user_io).await;
         }
 
-        let server_task = self.start_tcp().await?;
+        // Open the device before listening so that errors (e.g. another program using the serial
+        // port) are reported before anything tries to connect.
+        let dev_conn = connect_device(&device)?;
+        let addr = self.args.tcp.as_deref().unwrap_or("127.0.0.1:35537");
+        // When GDB runs as a subprocess, it needs to use stdin itself.
+        let input = if self.args.tcp.is_some() {
+            UserInput::stdin()
+        } else {
+            UserInput::none()
+        };
+        let server = server::spawn(dev_conn, addr, self.args.user_io, input).await?;
 
         if self.args.tcp.is_some() {
+            // This allows VS Code and others to know when we're ready to connect.
+            eprintln!("Listening on {}", server.local_addr);
             debug!("TCP mode is on: won't spawn a debugger subprocess");
-            server_task.await?;
+            server.task.await?;
             return Ok(());
         }
 
@@ -306,59 +304,4 @@ fn connect_device(device: &SerialDevice) -> anyhow::Result<SerialConnection> {
     device
         .connect(Duration::from_secs(5))
         .context("Failed to open the V5's serial port (another program may be using it)")
-}
-
-async fn serve_device_serial(
-    mut dev_conn: SerialConnection,
-    server: TcpListener,
-    user_io: UserIoMode,
-) -> anyhow::Result<()> {
-    // Pause the program in case it's running so that GDB can attach to it.
-    const CTRL_C: u8 = 0x03;
-    debug!("Sending interrupt to device");
-    dev_conn.write_user(&[CTRL_C]).await?;
-
-    let mut program_output = [0; 2048];
-    let mut program_input = [0; 4096];
-
-    let user_out = make_user_out(stderr(), user_io);
-    let (client, _addr) = server.accept().await?;
-    let mut stream = V5SerialStream::new(dev_conn, client, user_out, make_error_handler());
-
-    loop {
-        tokio::select! {
-            read = stream.device.read_user(&mut program_output) => {
-                match read {
-                    Ok(0) => {
-                        error!("Device disconnected");
-                        break;
-                    }
-                    Ok(size) => stream.handle_device_data(&program_output[..size]).await?,
-                    Err(err) => {
-                        error!("Device disconnected: {err}");
-                        break;
-                    }
-                }
-            },
-            read = stream.client.read(&mut program_input) => {
-                match read {
-                    Ok(0) => break,
-                    Ok(size) => {
-                        let good = stream.handle_client_data(&program_input[..size]).await;
-                        if !good {
-                            // The device was likely unplugged. Exit cleanly instead of
-                            // panicking on the failed write.
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        error!("GDB connection closed: {err}");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
