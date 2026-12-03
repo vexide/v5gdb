@@ -127,8 +127,11 @@ impl StdioTransport {
         }
 
         while let Some(raw) = serial::read_byte(Channel::USER) {
-            if let Some(byte) = self.demux.feed(raw) {
-                return Some(byte);
+            match self.demux.feed(raw) {
+                Some((mux::ChannelId::Debug, byte)) => return Some(byte),
+                Some((mux::ChannelId::User, byte)) => mux::queue_user_input(byte),
+                // The Debugger Logs channel only makes sense in the device->host direction.
+                Some((mux::ChannelId::DebugLog, _)) | None => {}
             }
         }
 
@@ -151,7 +154,7 @@ impl Default for StdioTransport {
 // SAFETY: Serial reading is safe to perform from an interrupt context because it just reads from
 // a lock-free SPSC ringbuffer which is filled asynchronously by CPU0. To ensure there is actually
 // only one consumer at a time, [`mux::enable_auto_muxing`] redirects the program's serial reads to
-// the queue that [`mux::Demux`] fills, and this type doesn't implement Sync. Pushing to that queue
+// the queue that this transport fills, and this type doesn't implement Sync. Pushing to that queue
 // is lock-free, so it's also interrupt-safe. See also:
 // <https://internals.vexide.dev/sdk/tasks#system-tasks>.
 unsafe impl Transport for StdioTransport {

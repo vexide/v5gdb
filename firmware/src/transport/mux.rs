@@ -37,8 +37,8 @@ const USER_RX_CAPACITY: usize = 1024;
 /// User input received from the host, waiting for the program to read it.
 static USER_RX: UserRx = UserRx::new();
 
-/// A queue of user input, filled by [`Demux`] and read by the program's `vexSerialReadChar` and
-/// `vexSerialPeekChar` calls.
+/// A queue of user input, filled by [`queue_user_input`] and read by the program's
+/// `vexSerialReadChar` and `vexSerialPeekChar` calls.
 ///
 /// The producer is only used by the transport, which only runs while the debugger's session is
 /// locked, so it's never contended. The consumer is used by the program's serial reads, which may
@@ -123,6 +123,14 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Queues a byte of user input received from the host so it can be read with `vexSerialReadChar`.
+///
+/// If the queue is full, the byte is dropped, and a later call to [`warn_if_user_input_dropped`]
+/// will report the overflow. This is safe to call from an interrupt context.
+pub fn queue_user_input(byte: u8) {
+    USER_RX.push(byte);
+}
+
 /// Logs a warning if user input has been dropped since the last call because the program didn't
 /// read it fast enough.
 pub fn warn_if_user_input_dropped() {
@@ -194,6 +202,20 @@ pub enum ChannelId {
     DebugLog = b'l',
 }
 
+/// Parses a channel ID, or returns the unknown channel as an integer.
+impl TryFrom<u8> for ChannelId {
+    type Error = u8;
+
+    fn try_from(id: u8) -> Result<Self, Self::Error> {
+        match id {
+            b'u' => Ok(Self::User),
+            b'd' => Ok(Self::Debug),
+            b'l' => Ok(Self::DebugLog),
+            _ => Err(id),
+        }
+    }
+}
+
 /// The size of the buffer used to build a single outgoing packet.
 ///
 /// This is intentionally a lot smaller than the system's out buffer size to support tasks with very
@@ -210,9 +232,8 @@ const _: () = assert!(cobs::max_encoding_length(1 + MAX_PAYLOAD_LEN) + 1 <= PACK
 
 /// Decoder for the multiplexed serial stream sent by the host.
 ///
-/// Bytes are decoded one at a time as they arrive, so no buffer is needed for whole packets.
-/// Debugger bytes are returned to the transport and user bytes are queued for the program's
-/// `vexSerialReadChar` and `vexSerialPeekChar` calls.
+/// Bytes are decoded one at a time as they arrive, without a buffer. Decoded bytes are returned
+/// along with their channel, and the caller must decide what to do with it.
 #[derive(Debug)]
 pub struct Demux {
     cobs: DecoderState,
@@ -229,6 +250,7 @@ enum ChannelState {
 }
 
 impl Demux {
+    /// Creates a fresh decoder that isn't currently processing any packet.
     pub const fn new() -> Self {
         Self {
             cobs: DecoderState::Idle,
@@ -238,9 +260,11 @@ impl Demux {
 
     /// Processes one byte received from the host.
     ///
-    /// Returns the decoded byte if it belongs to the debugger channel. Bytes on the user channel
-    /// are queued for the program to read. This is safe to call from an interrupt context.
-    pub fn feed(&mut self, byte: u8) -> Option<u8> {
+    /// Returns the decoded payload byte and the channel it was sent on, or `None` if `byte` isn't
+    /// part of a valid payload (for example because it was framing, a channel ID, or part of a
+    /// packet with an unknown channel). This is safe to call from an interrupt context.
+    #[must_use = "the caller is responsible for deciding what to do with the decoded data"]
+    pub fn feed(&mut self, byte: u8) -> Option<(ChannelId, u8)> {
         match self.cobs.feed(byte) {
             Ok(DecodeResult::NoData) => {}
             Ok(DecodeResult::DataStart | DecodeResult::DataComplete) | Err(_) => {
@@ -248,16 +272,11 @@ impl Demux {
             }
             Ok(DecodeResult::DataContinue(data)) => match self.channel {
                 ChannelState::Pending => {
-                    self.channel = match data {
-                        b'u' => ChannelState::Known(ChannelId::User),
-                        b'd' => ChannelState::Known(ChannelId::Debug),
-                        // The Debugger Logs channel only makes sense in the device->host direction.
-                        _ => ChannelState::Invalid,
-                    };
+                    self.channel = ChannelId::try_from(data)
+                        .map_or(ChannelState::Invalid, ChannelState::Known);
                 }
-                ChannelState::Known(ChannelId::Debug) => return Some(data),
-                ChannelState::Known(ChannelId::User) => USER_RX.push(data),
-                ChannelState::Known(ChannelId::DebugLog) | ChannelState::Invalid => {}
+                ChannelState::Known(channel) => return Some((channel, data)),
+                ChannelState::Invalid => {}
             },
         }
 
@@ -310,7 +329,7 @@ pub fn write_all(channel: ChannelId, mut buf: &[u8]) {
 ///
 /// This module contains replacements for the standard `vexSerial*` functions which automatically
 /// add additional framing so that serial consumers can easily differentiate debug data from
-/// standard user I/O. Reads return the user input that [`Demux`] has received from the host.
+/// standard user I/O. Reads return the user input queued by [`queue_user_input`].
 mod user {
     use core::sync::atomic::Ordering;
 
