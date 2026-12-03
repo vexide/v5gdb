@@ -26,7 +26,7 @@ use ureq::http::header::USER_AGENT;
 /// The xPack GNU Arm Embedded GCC release that GDB is taken from.
 const XPACK_VERSION: &str = "15.2.1-1.1";
 /// This allows us to publish new releases of the repack without updating xPack.
-const REVISION: u32 = 1;
+const REVISION: u32 = 2;
 
 const XPACK_URL: &str = "https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack";
 
@@ -516,6 +516,9 @@ impl ArchiveFormat {
                 }
                 EntryKind::Symlink(target) => {
                     header.set_entry_type(tar::EntryType::Symlink);
+                    // Without this, the size field is left blank, which the `tar` crate (used by
+                    // the CLI to extract GDB) refuses to read.
+                    header.set_size(0);
                     tar.append_link(&mut header, path, target)?;
                 }
             }
