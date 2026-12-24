@@ -12,9 +12,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   starting a debugger or interrupting the program.
 - Programs can now read serial input while v5gdb's stdio transport is active. In `--tcp` and
   `--terminal` mode, the CLI sends its stdin to the program.
+- The CLI now offers to download GDB if it can't find any compatible version installed on your
+  computer. Once downloaded, this version is preferred over others, unless you choose a specific
+  debugger with `--client`.
+- Added the `--download-gdb` flag, which downloads or updates v5gdb's GDB (without asking interactively).
+- Added the `--offline`/`$V5GDB_OFFLINE` flag, which prevents the CLI from accessing the internet.
+- Added `--print client-path`, which prints the path of the debugger that the CLI would start.
 
 ### Changed
 
+- The CLI now exits with a non-zero status on failure.
+- The CLI now ignores `gdb` and `gdb-multiarch` executables as possible clients when the installed
+  versions don't support ARMv7.
+- Boolean environment variables like `V5GDB_NO_DISCOVER_ELF` now support values like `1`/`0`.
 - **Breaking:** the CLI now sends COBS-framed packets to the device (the same format the device
   already used for its output). Older CLIs won't be able to talk to this version of the debugger.
 - In `--tcp` mode, the program's output and input are forwarded as soon as the CLI starts, and the

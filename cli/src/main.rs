@@ -1,16 +1,24 @@
 use std::{
-    cell::OnceCell, env::current_dir, ffi::OsString, path::PathBuf, process::exit, time::Duration,
+    cell::OnceCell,
+    env::current_dir,
+    ffi::OsString,
+    path::PathBuf,
+    process::{ExitCode, exit},
+    time::Duration,
 };
 
-use anyhow::Context;
-use clap::{Parser, builder::styling};
+use anyhow::{Context, bail};
+use clap::{
+    Parser,
+    builder::{FalseyValueParser, styling},
+};
 use tokio::io::AsyncWrite;
 use tracing::{debug, error, trace, warn};
 use tracing_subscriber::EnvFilter;
 use vex_v5_serial::serial::{SerialConnection, SerialDevice, find_devices};
 
 use crate::{
-    debugger::{Debugger, DebuggerKind},
+    debugger::{Debugger, DebuggerKind, GdbDownload},
     framework::{Project, ProjectKind},
     input::UserInput,
     serial::{ErrorHandler, SerialStreamError, pros::ProsDecoder},
@@ -18,24 +26,39 @@ use crate::{
 
 mod debugger;
 mod framework;
+mod gdb_download;
 mod input;
 mod serial;
 mod server;
 mod terminal;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
     init_logging(args.debug_io)?;
     args.warn_if_ignored_args();
 
     if let Err(err) = run(args).await {
         error!("{err:?}");
+        Ok(ExitCode::FAILURE)
+    } else {
+        Ok(ExitCode::SUCCESS)
     }
-    Ok(())
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    if let Some(what) = args.print {
+        return args.print(what);
+    }
+
+    // This might ask to download GDB, which is easier to read before any program output appears and
+    // doesn't need a brain to be connected.
+    let debugger = if args.tcp.is_none() && !args.terminal {
+        Some(args.make_debugger()?)
+    } else {
+        None
+    };
+
     debug!("Scanning for VEX V5 devices to connect to...");
     let mut all_devices = find_devices()?;
     if all_devices.is_empty() {
@@ -45,7 +68,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let device = all_devices.remove(0);
     debug!(device = ?device, "We'll use this device");
 
-    let mut app = App::new(args, device)?;
+    let mut app = App::new(args, device, debugger)?;
     app.run().await?;
 
     Ok(())
@@ -54,9 +77,20 @@ async fn run(args: Args) -> anyhow::Result<()> {
 /// A format which can be used to decode user serial output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum UserIoMode {
+    /// The format to use is inferred from the current directory.
     Auto,
+    /// Program output is decoded using the PROS serial wire format.
     Pros,
+    /// No extra processing is applied.
     Raw,
+}
+
+/// Information that `--print` can print instead of starting the debugger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PrintKind {
+    /// Path to the debug client that v5gdb would start, as plain text. May attempt to install it if
+    /// needed. Compatible with `--download-gdb`.
+    ClientPath,
 }
 
 pub const STYLES: styling::Styles = styling::Styles::styled()
@@ -95,16 +129,10 @@ struct Args {
     #[clap(long)]
     debug_io: bool,
     /// Disables auto-discovery of ELF files when none are specified.
-    #[clap(long, env = "V5GDB_NO_DISCOVER_ELF")]
+    #[clap(long, env = "V5GDB_NO_DISCOVER_ELF", value_parser = FalseyValueParser::new())]
     #[clap(conflicts_with_all = ["tcp", "terminal"])]
     no_discover_elf: bool,
     /// Controls the format which is used to parse user serial output.
-    ///
-    /// auto: The format to use is inferred from the current directory.
-    ///
-    /// pros: Program output is decoded using the PROS serial wire format.
-    ///
-    /// raw: No extra processing is applied.
     #[clap(long, default_value = "auto", env = "V5GDB_USER_IO")]
     user_io: UserIoMode,
     /// The debug client to use. It must accept GDB's command-line arguments (or LLDB's, if
@@ -118,6 +146,20 @@ struct Args {
     #[clap(long)]
     #[clap(conflicts_with_all = ["tcp", "terminal"])]
     lldb: bool,
+    /// Download/update a compatible GDB and use it, even if another GDB is installed.
+    ///
+    /// Without this flag, v5gdb uses the GDB you already have installed (if any), and only
+    /// downloads GDB if confirmed interactively.
+    #[clap(long)]
+    #[clap(conflicts_with_all = ["tcp", "terminal", "client", "lldb"])]
+    download_gdb: bool,
+    /// Don't access the internet (e.g. to download GDB).
+    #[clap(long, env = "V5GDB_OFFLINE", value_parser = FalseyValueParser::new())]
+    offline: bool,
+    /// Print some information and exit without connecting to a robot.
+    #[clap(long, value_name = "WHAT")]
+    #[clap(conflicts_with_all = ["tcp", "terminal"])]
+    print: Option<PrintKind>,
     /// Extra arguments to pass to the debug client.
     #[clap(short = 'C', long = "client-arg")]
     #[clap(conflicts_with_all = ["tcp", "terminal"])]
@@ -125,6 +167,13 @@ struct Args {
 }
 
 impl Args {
+    fn print(&self, what: PrintKind) -> anyhow::Result<()> {
+        match what {
+            PrintKind::ClientPath => println!("{}", self.make_debugger()?.path().display()),
+        }
+        Ok(())
+    }
+
     fn debugger_kind(&self) -> DebuggerKind {
         if self.lldb {
             DebuggerKind::Lldb
@@ -140,10 +189,22 @@ impl Args {
     fn make_debugger(&self) -> anyhow::Result<Debugger> {
         let kind = self.debugger_kind();
         if let Some(client) = &self.client {
+            debug!(?kind, ?client, "Using explicitly specified client");
             Ok(Debugger::from_user(client, kind)?)
         } else {
-            debug!(kind = ?kind, "Searching for known debuggers");
-            Ok(Debugger::find(kind)?)
+            // Clap's `conflicts_with` would also reject `V5GDB_OFFLINE=0`.
+            if self.download_gdb && self.offline {
+                bail!("--download-gdb can't be used in offline mode (--offline or $V5GDB_OFFLINE)");
+            }
+            let download = if self.download_gdb {
+                GdbDownload::Always
+            } else if self.offline {
+                GdbDownload::Never
+            } else {
+                GdbDownload::Ask
+            };
+            debug!(?kind, ?download, "Searching for known debuggers");
+            Debugger::find(kind, download)
         }
     }
 
@@ -163,14 +224,19 @@ struct App {
     args: Args,
     project: OnceCell<Option<Project>>,
     device: Option<SerialDevice>,
+    /// The debugger that v5gdb will start as a subprocess, if any.
+    ///
+    /// In some modes (TCP server/terminal), no debugger is started.
+    debugger: Option<Debugger>,
     dir: PathBuf,
 }
 
 impl App {
-    fn new(args: Args, device: SerialDevice) -> anyhow::Result<Self> {
+    fn new(args: Args, device: SerialDevice, debugger: Option<Debugger>) -> anyhow::Result<Self> {
         Ok(Self {
             args,
             device: Some(device),
+            debugger,
             project: OnceCell::new(),
             dir: current_dir()?,
         })
@@ -244,7 +310,10 @@ impl App {
             return Ok(());
         }
 
-        let debugger = self.args.make_debugger()?;
+        let debugger = self
+            .debugger
+            .take()
+            .expect("debugger should be resolved when not in TCP mode");
         let elf_files_to_debug = self.elf_files_to_debug();
         let extra_args = &self.args.client_args;
 
