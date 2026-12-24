@@ -13,7 +13,7 @@ use clap::{
     builder::{FalseyValueParser, styling},
 };
 use tokio::io::AsyncWrite;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 use tracing_subscriber::EnvFilter;
 use vex_v5_serial::serial::{SerialConnection, SerialDevice, find_devices};
 
@@ -36,7 +36,6 @@ mod terminal;
 async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
     init_logging(args.debug_io)?;
-    args.warn_if_ignored_args();
 
     if let Err(err) = run(args).await {
         error!("{err:?}");
@@ -205,17 +204,6 @@ impl Args {
             };
             debug!(?kind, ?download, "Searching for known debuggers");
             Debugger::find(kind, download)
-        }
-    }
-
-    fn warn_if_ignored_args(&self) {
-        if self.tcp.is_some()
-            && (self.client.is_some() || !self.client_args.is_empty() || self.lldb)
-        {
-            warn!(
-                "--client/--client-arg/--lldb was specified, but these don't do anything when \
-            --tcp is specified"
-            );
         }
     }
 }
