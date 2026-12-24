@@ -1,9 +1,5 @@
 use std::{
-    cell::OnceCell,
-    env::current_dir,
-    ffi::OsString,
-    path::PathBuf,
-    process::{ExitCode, exit},
+    cell::OnceCell, env::current_dir, ffi::OsString, path::PathBuf, process::ExitCode,
     time::Duration,
 };
 
@@ -64,8 +60,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     debug!("Scanning for VEX V5 devices to connect to...");
     let mut all_devices = find_devices()?;
     if all_devices.is_empty() {
-        error!("No V5 device is connected");
-        exit(1);
+        bail!("No V5 device is connected");
     }
     let device = all_devices.remove(0);
     debug!(device = ?device, "We'll use this device");
