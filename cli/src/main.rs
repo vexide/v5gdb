@@ -32,13 +32,16 @@ mod serial;
 mod server;
 mod terminal;
 
+/// Log target for fatal errors; shown even if other logs are disabled.
+const FATAL_TARGET: &str = "v5gdb::fatal";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
     init_logging(args.debug_io)?;
 
     if let Err(err) = run(args).await {
-        error!("{err:?}");
+        error!(target: FATAL_TARGET, "{err:?}");
         Ok(ExitCode::FAILURE)
     } else {
         Ok(ExitCode::SUCCESS)
@@ -318,7 +321,8 @@ fn init_logging(debug_io: bool) -> anyhow::Result<()> {
     let mut filter = EnvFilter::builder()
         .with_env_var("V5GDB_LOG")
         .with_default_directive(tracing::Level::WARN.into())
-        .from_env()?;
+        .from_env()?
+        .add_directive(format!("{FATAL_TARGET}=error").parse()?);
     if debug_io {
         filter = filter.add_directive("v5gdb::serial=trace".parse()?);
     }
