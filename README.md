@@ -114,7 +114,7 @@ v5gdb extends GDB's `monitor` command with V5-specific tools:
 
 v5gdb uses the same protocol as gdbserver (GDB Remote Serial Protocol), so your favorite debugger probably already supports it. Supported debuggers include: GDB, LLDB, the C/C++ extension in VS Code, CLion, Eclipse CDT, rust-gdb, and more.
 
-By default, running the `v5gdb` command will start GDB as a subprocess, but if you'd like to connect to a different debugger (such as one listed above) you can start it in [TCP Server Mode](https://v5gdb.vexide.dev/reference/cli.html#--tcp-addr-tcp-server-mode).
+By default, running the `v5gdb` command will start GDB as a subprocess (offering to download it if it isn't installed), but if you'd like to connect to a different debugger (such as one listed above) you can start it in [TCP Server Mode](https://v5gdb.vexide.dev/reference/cli.html#--tcp-addr-tcp-server-mode).
 
 ## Design
 

@@ -72,7 +72,7 @@ jobs:
         run: |
           mkdir "extracted gdb"
           if [ -f "dist/$NAME.zip" ]; then
-            unzip -q "dist/$NAME.zip" -d "extracted gdb"
+            7z x "dist/$NAME.zip" -o"extracted gdb"
           else
             tar -xzf "dist/$NAME.tar.gz" -C "extracted gdb"
           fi

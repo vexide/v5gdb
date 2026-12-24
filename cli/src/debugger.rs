@@ -4,28 +4,29 @@ use std::{
     fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
+    process::Stdio,
 };
 
+use anyhow::Context;
 use thiserror::Error;
 use tokio::process::{Child, Command};
-use tracing::debug;
+use tracing::{debug, trace};
 use which::which;
 
-#[derive(Debug, Error)]
-#[error("v5gdb couldn't find any debuggers installed on your system.\n\
-Please install one of the following:\n{}", self.list())]
-pub struct FindDebuggerError {
-    known_debuggers: Vec<String>,
-}
+use crate::gdb_download;
 
-impl FindDebuggerError {
-    fn list(&self) -> String {
-        self.known_debuggers
-            .iter()
-            .map(|exe| format!("  - {exe}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+/// The error for when no debugger could be found.
+#[derive(Debug, Error)]
+pub enum FindDebuggerError {
+    #[error(
+        "v5gdb uses GDB to debug your program, but GDB isn't installed.\n\
+        To install it, run v5gdb again with --download-gdb.\n\n\
+        If you'd rather use your own GDB, install e.g. arm-none-eabi-gdb or pass its path with \
+        --client."
+    )]
+    NoGdb,
+    #[error("v5gdb couldn't find LLDB. Install it, or pass its path with --client.")]
+    NoLldb,
 }
 
 /// Commands which are fed to GDB before connecting to the V5 Brain to improve performance and
@@ -82,6 +83,17 @@ pub struct UserDebuggerError {
     source: which::Error,
 }
 
+/// Controls when v5gdb is allowed to download its own GDB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdbDownload {
+    /// Download GDB (or update it) and use it, even if another GDB is installed.
+    Always,
+    /// Ask before downloading GDB if no other GDB is installed.
+    Ask,
+    /// Never download GDB.
+    Never,
+}
+
 #[derive(Debug)]
 pub struct Debugger {
     path: PathBuf,
@@ -89,20 +101,22 @@ pub struct Debugger {
 }
 
 impl Debugger {
-    pub fn find(kind: DebuggerKind) -> Result<Self, FindDebuggerError> {
+    /// Finds (or installs) a debugger of the given kind.
+    ///
+    /// `download` controls whether GDB may be downloaded. LLDB is never downloaded.
+    pub fn find(kind: DebuggerKind, download: GdbDownload) -> anyhow::Result<Self> {
         match kind {
-            DebuggerKind::Gdb => Self::find_gdb(),
-            DebuggerKind::Lldb => Self::find_lldb(),
+            DebuggerKind::Gdb => Self::find_gdb(download),
+            DebuggerKind::Lldb => Ok(Self::find_lldb()?),
         }
     }
 
+    /// Finds LLDB on PATH and uses it as a debugger.
     fn find_lldb() -> Result<Self, FindDebuggerError> {
         const LLDB: &str = "lldb";
 
         let Ok(resolved_lldb) = which(LLDB) else {
-            return Err(FindDebuggerError {
-                known_debuggers: vec![LLDB.to_string()],
-            });
+            return Err(FindDebuggerError::NoLldb);
         };
 
         Ok(Self {
@@ -111,34 +125,50 @@ impl Debugger {
         })
     }
 
-    fn find_gdb() -> Result<Self, FindDebuggerError> {
-        const ARM_GDB: &str = "arm-none-eabi-gdb";
-        const GENERIC_GDB_NAMES: [&str; 2] = ["gdb-multiarch", "gdb"];
+    /// Find a GDB installation on the system, downloading one if requested.
+    ///
+    /// If interactive and the download setting is [`Ask`](GdbDownload::Ask), this will prompt the
+    /// user to download GDB when nothing is installed, then return the newly-downloaded debugger.
+    fn find_gdb(download: GdbDownload) -> anyhow::Result<Self> {
+        if download == GdbDownload::Always {
+            return Ok(Self::new_gdb(
+                gdb_download::install().context("couldn't install GDB")?,
+            ));
+        }
 
-        // Prefer an ARM GDB, including one from a PROS toolchain, over a generic GDB that might not
-        // have been built with ARM support.
-        let resolved_gdb = which(ARM_GDB)
-            .ok()
+        // v5gdb's GDB is known to work well, so we prefer it if it's already installed. Otherwise
+        // we prefer the system ARM GDB or PROS GDB, since it's guaranteed to support armv7. Finally
+        // we check for a generic gdb that happens to support armv7.
+        let found = gdb_download::installed()
+            .or_else(|| which(ARM_GDB).ok())
             .or_else(find_pros_toolchain_gdb)
-            .or_else(|| GENERIC_GDB_NAMES.into_iter().find_map(|n| which(n).ok()));
+            .or_else(find_generic_gdb);
+        if let Some(path) = found {
+            debug!(?path, "Found existing GDB installation");
+            return Ok(Self::new_gdb(path));
+        }
 
-        let Some(resolved_gdb) = resolved_gdb else {
-            let mut known_debuggers = vec![
-                ARM_GDB.to_string(),
-                format!(
-                    r#"PROS Toolchain via {} ("OneClick")"#,
-                    vscode_link("PROS VS Code Extension", "extension/sigbots.pros")
-                ),
-                "PROS Toolchain via $PROS_TOOLCHAIN env variable".to_string(),
-            ];
-            known_debuggers.extend(GENERIC_GDB_NAMES.map(String::from));
-            return Err(FindDebuggerError { known_debuggers });
-        };
+        // Nothing suitable is installed right now. If we're interactive, it wouldn't hurt to ask
+        // the user proactively if we should download something.
+        let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+        if download == GdbDownload::Never || !interactive || !confirm_download()? {
+            return Err(FindDebuggerError::NoGdb.into());
+        }
+        Ok(Self::new_gdb(
+            gdb_download::install().context("couldn't install GDB")?,
+        ))
+    }
 
-        Ok(Self {
-            path: resolved_gdb,
+    fn new_gdb(path: PathBuf) -> Self {
+        Self {
+            path,
             kind: DebuggerKind::Gdb,
-        })
+        }
+    }
+
+    /// Gets the path to this debugger's client executable.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Uses a debugger that the user chose.
@@ -155,6 +185,11 @@ impl Debugger {
         })
     }
 
+    /// Run the debugger interactively, using the given ELF files for symbols, and passing
+    /// the given additional arguments.
+    ///
+    /// The debugger will be configured to immediately connect to `localhost:35537` on startup, and
+    /// will run commands on startup intended to improve remote debugging performance.
     pub async fn start(&self, elf_files: &[PathBuf], extra_args: &[OsString]) -> io::Result<()> {
         debug!(
             debugger = ?self,
@@ -236,6 +271,53 @@ fn lldb_quote(path: &Path) -> String {
     format!("\"{escaped}\"")
 }
 
+const ARM_GDB: &str = "arm-none-eabi-gdb";
+const GENERIC_GDB_NAMES: [&str; 2] = ["gdb-multiarch", "gdb"];
+
+/// Asks the user whether to download GDB.
+fn confirm_download() -> anyhow::Result<bool> {
+    eprint!(
+        "v5gdb uses GDB to debug your program, but GDB isn't installed.\n\
+        Installing it will require a ~20 MB download. No admin access is needed.\n\
+        Proceed with the installation? [Y/n] "
+    );
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer)? == 0 {
+        // Stdin was closed, e.g. with Ctrl-D.
+        return Ok(false);
+    }
+    let answer = answer.trim();
+    Ok(answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+/// Finds a generic GDB on PATH that supports ARM.
+///
+/// GDB installations that do not support `armv7` will be ignored.
+fn find_generic_gdb() -> Option<PathBuf> {
+    GENERIC_GDB_NAMES
+        .into_iter()
+        .inspect(|name| trace!(name, "Looking for generic GDB"))
+        .filter_map(|name| which(name).ok())
+        .inspect(|path| debug!(?path, "Found a candidate generic GDB"))
+        .find(|gdb| supports_arm(gdb))
+}
+
+/// Checks that `gdb` starts and can debug ARMv7 code.
+fn supports_arm(gdb: &Path) -> bool {
+    let mut cmd = std::process::Command::new(gdb);
+    cmd.args(["-nx", "-batch"])
+        .args(["-ex", "set architecture armv7", "-ex", "show architecture"])
+        .stdin(Stdio::null());
+    trace!(?cmd);
+    let output = cmd.output();
+
+    // If GDB doesn't know about ARM, then the "show arch" command wouldn't contain ARM.
+    let supported =
+        output.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("\"armv7\""));
+    debug!(?gdb, supported, "Checked whether GDB supports ARM");
+    supported
+}
+
 /// Looks for `arm-none-eabi-gdb` in the toolchain named by `$PROS_TOOLCHAIN`, then in the
 /// toolchain installed by the PROS VS Code extension's "One-Click" installer.
 ///
@@ -297,27 +379,6 @@ fn editor_config_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|home| home.join(".config")))
     }
-}
-
-/// Returns `text`, made into a link that opens the given `vscode:{path}` link if v5gdb is running
-/// in a VS Code terminal.
-fn vscode_link(text: &str, path: &str) -> String {
-    let in_vscode = env::var_os("TERM_PROGRAM").is_some_and(|p| p == "vscode");
-    if !in_vscode || !io::stderr().is_terminal() {
-        return text.to_string();
-    }
-
-    // Insiders builds register a different URL scheme than stable VS Code.
-    let is_insiders = env::var("TERM_PROGRAM_VERSION").is_ok_and(|v| v.ends_with("-insider"));
-    let scheme = if is_insiders {
-        "vscode-insiders"
-    } else {
-        "vscode"
-    };
-
-    // OSC 8 terminal hyperlink:
-    // <https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda>
-    format!("\x1b]8;;{scheme}:{path}\x1b\\{text}\x1b]8;;\x1b\\")
 }
 
 async fn wait(process: &mut Child) -> io::Result<()> {
