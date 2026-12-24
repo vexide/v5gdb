@@ -7,6 +7,10 @@ publish = false
 [lib]
 name = "v5gdb"
 crate-type = ["staticlib"]
+# The test harness links std, whose panic handler conflicts with the one in this crate, so keeping
+# it on would cause false-positive Rust Analyzer errors.
+test = false
+bench = false
 
 [build-dependencies]
 cbindgen = "0.29.4"
