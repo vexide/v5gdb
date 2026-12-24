@@ -181,6 +181,7 @@ impl Bundle {
             .with_context(|| format!("failed to download {url}"))?;
 
         let body = response.into_body();
+        eprintln!("Downloading GDB (v{VERSION})");
         let progress = match body.content_length() {
             Some(len) => ProgressBar::new(len),
             None => ProgressBar::no_length(),
