@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
+use object::{Object, elf::EF_ARM_ABI_FLOAT_HARD, read::FileFlags};
 use thiserror::Error;
 use tokio::process::{Child, Command};
 use tracing::{debug, trace};
@@ -230,7 +231,30 @@ fn add_gdb_args(cmd: &mut Command, elf_files: &[PathBuf]) {
     for command in GDB_STARTUP_COMMANDS {
         cmd.arg(format!("--eval-command={command}"));
     }
+    // GDB normally detects the float ABI from .ARM.attributes, but PROS and vexide programs don't
+    // have that section, so it would assume soft-float and look for float return values in r0.
+    if let Some(elf) = elf_files.first() {
+        match is_hard_float(elf) {
+            Ok(hf) if hf => {
+                cmd.arg("--eval-command=set arm fpu vfp");
+            }
+            Err(err) => {
+                debug!(?elf, "Couldn't check the ELF file's float ABI: {err}");
+            }
+            _ => {}
+        }
+    }
     cmd.arg("--eval-command=target remote :35537");
+}
+
+/// Returns whether an ARM ELF file uses the hard-float calling convention.
+fn is_hard_float(elf: &Path) -> anyhow::Result<bool> {
+    let data = fs::read(elf)?;
+    let flags = object::File::parse(&*data)?.flags();
+    Ok(match flags {
+        FileFlags::Elf { e_flags, .. } => e_flags.0 & EF_ARM_ABI_FLOAT_HARD != 0,
+        _ => false,
+    })
 }
 
 /// Adds the arguments that make LLDB load the given ELF files and connect to the V5 Brain.
