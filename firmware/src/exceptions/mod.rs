@@ -361,7 +361,7 @@ pub(crate) mod arm {
     }
 
     impl DebugEventContext {
-        /// Read the ARM instruction which the exception would return to.
+        /// Read the ARM/Thumb instruction which the exception would return to.
         ///
         /// # Safety
         ///
@@ -372,6 +372,13 @@ pub(crate) mod arm {
         pub unsafe fn read_instr(&self) -> Instruction {
             let ptr = self.program_counter as *mut u32;
             unsafe { Instruction::read(ptr, self.cpsr.thumb()) }
+        }
+
+        /// Read the ARM/Thumb instruction which the exception would return to, or return None if
+        /// the program counter is misaligned or unreadable.
+        #[must_use]
+        pub fn try_read_instr(&self) -> Option<Instruction> {
+            Instruction::try_read(self.program_counter, self.cpsr.thumb())
         }
 
         /// Load the address or instruction which the faulting instruction attempted to operate on.

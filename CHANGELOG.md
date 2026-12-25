@@ -34,6 +34,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Detaching GDB (`detach`, or quitting GDB) now resumes the program. Before, the program stayed
   paused until another GDB connected. Use GDB's `disconnect` command to leave it paused.
 
+### Fixed
+
+- `step` in GDB can now step into functions called via a linker veneer instead of always stepping
+  over them. This allows you to step into code defined in PROS libraries like the kernel or Lemlib
+  (which are stored in the cold package) from user code (stored in the hot package) and vice versa.
+- v5gdb now properly loads ELF files in GDB when their paths contain spaces.
+- v5gdb now properly puts GDB in hard-float mode when debugging a hard-float program, which allows
+  it to more consistently read float return values (e.g. after `finish`) from the right register.
+
 ## [0.1.0-beta.2]
 
 ### Added

@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
+use object::{Object, elf::EF_ARM_ABI_FLOAT_HARD, read::FileFlags};
 use thiserror::Error;
 use tokio::process::{Child, Command};
 use tracing::{debug, trace};
@@ -217,20 +218,43 @@ impl Debugger {
 fn add_gdb_args(cmd: &mut Command, elf_files: &[PathBuf]) {
     let mut elves = elf_files.iter();
     if let Some(main_elf_file) = elves.next() {
-        cmd.arg(format!("--eval-command=file {}", main_elf_file.display()));
+        cmd.arg(format!("--eval-command=file {}", quote_path(main_elf_file)));
     }
     for elf_file in elves {
         // `with confirm off` skips the "add symbol table from file" prompt.
         cmd.arg(format!(
             "--eval-command=with confirm off -- add-symbol-file {}",
-            elf_file.display()
+            quote_path(elf_file)
         ));
     }
 
     for command in GDB_STARTUP_COMMANDS {
         cmd.arg(format!("--eval-command={command}"));
     }
+    // GDB normally detects the float ABI from .ARM.attributes, but PROS and vexide programs don't
+    // have that section, so it would assume soft-float and look for float return values in r0.
+    if let Some(elf) = elf_files.first() {
+        match is_hard_float(elf) {
+            Ok(hf) if hf => {
+                cmd.arg("--eval-command=set arm fpu vfp");
+            }
+            Err(err) => {
+                debug!(?elf, "Couldn't check the ELF file's float ABI: {err}");
+            }
+            _ => {}
+        }
+    }
     cmd.arg("--eval-command=target remote :35537");
+}
+
+/// Returns whether an ARM ELF file uses the hard-float calling convention.
+fn is_hard_float(elf: &Path) -> anyhow::Result<bool> {
+    let data = fs::read(elf)?;
+    let flags = object::File::parse(&*data)?.flags();
+    Ok(match flags {
+        FileFlags::Elf { e_flags, .. } => e_flags.0 & EF_ARM_ABI_FLOAT_HARD != 0,
+        _ => false,
+    })
 }
 
 /// Adds the arguments that make LLDB load the given ELF files and connect to the V5 Brain.
@@ -243,7 +267,7 @@ fn add_lldb_args(cmd: &mut Command, elf_files: &[PathBuf]) {
     let mut elves = elf_files.iter();
     if let Some(main_elf_file) = elves.next() {
         cmd.arg("-o")
-            .arg(format!("target create {}", lldb_quote(main_elf_file)));
+            .arg(format!("target create {}", quote_path(main_elf_file)));
     }
 
     cmd.arg("-o").arg("gdb-remote 35537");
@@ -253,7 +277,7 @@ fn add_lldb_args(cmd: &mut Command, elf_files: &[PathBuf]) {
 
     // `--slide 0` loads each extra file at the addresses in its ELF headers.
     for elf_file in elves {
-        let elf_file = lldb_quote(elf_file);
+        let elf_file = quote_path(elf_file);
         cmd.arg("-o")
             .arg(format!("target modules add {elf_file}"))
             .arg("-o")
@@ -261,8 +285,8 @@ fn add_lldb_args(cmd: &mut Command, elf_files: &[PathBuf]) {
     }
 }
 
-/// Quotes a path so that LLDB's command parser treats it as a single argument.
-fn lldb_quote(path: &Path) -> String {
+/// Quotes a path so that GDB's and LLDB's command parsers treat it as a single argument.
+fn quote_path(path: &Path) -> String {
     let escaped = path
         .display()
         .to_string()
@@ -426,4 +450,25 @@ async fn wait(process: &mut Child) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdb_loads_elf_paths_with_spaces() {
+        let mut cmd = Command::new("gdb");
+        add_gdb_args(
+            &mut cmd,
+            &["my robot/hot.elf".into(), "my robot/cold.elf".into()],
+        );
+
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args[0], r#"--eval-command=file "my robot/hot.elf""#);
+        assert_eq!(
+            args[1],
+            r#"--eval-command=with confirm off -- add-symbol-file "my robot/cold.elf""#
+        );
+    }
 }
