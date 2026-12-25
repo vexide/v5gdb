@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `step` in GDB can now step into functions called via a linker veneer instead of always stepping
   over them. This allows you to step into code defined in PROS libraries like the kernel or Lemlib
   (which are stored in the cold package) from user code (stored in the hot package) and vice versa.
+- v5gdb now properly loads ELF files in GDB when their paths contain spaces.
 
 ## [0.1.0-beta.2]
 
