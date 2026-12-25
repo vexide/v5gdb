@@ -24,6 +24,20 @@ pub fn read_memory(start_addr: u32, data: &mut [u8]) -> usize {
     readable_bytes
 }
 
+/// Reads an aligned 32-bit word, or returns None if the address is misaligned or unreadable.
+pub fn read_word(addr: u32) -> Option<u32> {
+    let mut bytes = [0; 4];
+    let readable = addr.is_multiple_of(4) && read_memory(addr, &mut bytes) == bytes.len();
+    readable.then(|| u32::from_ne_bytes(bytes))
+}
+
+/// Reads an aligned 16-bit halfword, or returns None if the address is misaligned or unreadable.
+pub fn read_halfword(addr: u32) -> Option<u16> {
+    let mut bytes = [0; 2];
+    let readable = addr.is_multiple_of(2) && read_memory(addr, &mut bytes) == bytes.len();
+    readable.then(|| u16::from_ne_bytes(bytes))
+}
+
 /// Writes data from a buffer to a given address.
 ///
 /// Returns whether any bytes were written.

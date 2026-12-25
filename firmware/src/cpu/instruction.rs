@@ -1,5 +1,7 @@
 use core::ptr;
 
+use crate::gdb_target::memory;
+
 /// An instruction-set independent CPU instruction.
 ///
 /// Supports both the ARM (32-bit) instruction set and the Thumb (variable length) instruction set.
@@ -73,6 +75,23 @@ impl Instruction {
         } else {
             assert!(addr.is_aligned());
             Self::Arm(unsafe { ptr::read_volatile(addr) })
+        }
+    }
+
+    /// Reads either a thumb or ARM instruction from the given address, or returns None if the
+    /// address is misaligned or unreadable.
+    #[must_use]
+    pub fn try_read(addr: u32, thumb: bool) -> Option<Self> {
+        if !thumb {
+            return memory::read_word(addr).map(Self::Arm);
+        }
+
+        let hw1 = memory::read_halfword(addr)?;
+        if is_thumb32(hw1) {
+            let hw2 = memory::read_halfword(addr.checked_add(2)?)?;
+            Some(Self::Thumb32([hw1, hw2]))
+        } else {
+            Some(Self::Thumb16(hw1))
         }
     }
 
